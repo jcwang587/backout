@@ -99,7 +99,7 @@ end tell
 
 
 def wait_for_outlook_ready(timeout=90):
-    print("Waiting for Legacy Outlook to load", end="", flush=True)
+    print("Waiting for Outlook to load", end="", flush=True)
     start = time.time()
     while time.time() - start < timeout:
         snapshot = inbox_snapshot()
@@ -217,34 +217,26 @@ end tell
     if snapshot["current_month"] == 0:
         current_month = datetime.now().strftime("%Y-%m")
         print(
-            f"Warning: Legacy Outlook did not expose any {current_month} Inbox messages "
+            f"Warning: Outlook did not expose any {current_month} Inbox messages "
             f"(newest visible: {snapshot['newest']}). "
-            "If you see May mail in New Outlook, manually refresh/sync Legacy Outlook, then run this again."
+            "If you see recent mail in Outlook, manually refresh/sync Outlook, then run this again."
         )
 
 
 print("=== Outlook Email Backup (Mac) ===")
 
-print("Step 1: Switching to Legacy Outlook...")
+print("Step 1: Opening New Outlook...")
 quit_outlook()
-set_outlook_mode(new_outlook=False)
+set_outlook_mode(new_outlook=True)
 open_outlook()
 
 if not wait_for_outlook_ready():
-    print("Could not connect to Outlook. Restoring New Outlook and exiting.")
-    quit_outlook()
-    set_outlook_mode(new_outlook=True)
-    open_outlook()
+    print("Could not connect to Outlook. New Outlook remains selected.")
     exit(1)
 
 print("Step 2: Syncing and backing up emails...")
 sync_outlook()
 backup_inbox()
-
-print("Step 3: Switching back to New Outlook...")
-quit_outlook()
-set_outlook_mode(new_outlook=True)
-open_outlook()
 
 print("Done. New Outlook is now open.")
 get_stats()

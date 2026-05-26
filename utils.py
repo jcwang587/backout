@@ -3,9 +3,13 @@ import re
 import sqlite3
 import hashlib
 from datetime import datetime
+from email import policy
+from email.message import EmailMessage
+from email.utils import format_datetime, formataddr, parseaddr
 
 BASE_DIR = os.path.expanduser("~/email_backup")
 DB_PATH  = os.path.join(BASE_DIR, "backup.db")
+EXPORT_EXTENSION = ".eml"
 
 
 def init_db():
@@ -36,10 +40,27 @@ def is_backed_up(con, hash_val):
     return row is not None
 
 
+def get_backup_filepath(con, hash_val):
+    row = con.execute("SELECT filepath FROM emails WHERE hash = ?", (hash_val,)).fetchone()
+    return row[0] if row else None
+
+
 def record_backup(con, hash_val, date_str, sender, subject, filepath):
     con.execute(
         "INSERT INTO emails (hash, date, sender, subject, filepath, backed_up_at) VALUES (?,?,?,?,?,?)",
         (hash_val, date_str, sender, subject, filepath, datetime.now().isoformat())
+    )
+    con.commit()
+
+
+def update_backup_filepath(con, hash_val, date_str, sender, subject, filepath):
+    con.execute(
+        """
+        UPDATE emails
+        SET date = ?, sender = ?, subject = ?, filepath = ?, backed_up_at = ?
+        WHERE hash = ?
+        """,
+        (date_str, sender, subject, filepath, datetime.now().isoformat(), hash_val)
     )
     con.commit()
 
@@ -110,6 +131,29 @@ def parse_date(date_str):
     return datetime.now()
 
 
+def sender_header(sender):
+    name, addr = parseaddr(sender or "")
+    if addr:
+        return formataddr((name or addr, addr))
+    return (sender or "").strip() or "(unknown sender)"
+
+
+def write_eml(filepath, date_str, sender, subject, body, dt):
+    msg = EmailMessage()
+    msg["Date"] = format_datetime(dt)
+    msg["From"] = sender_header(sender)
+    msg["Subject"] = (subject or "(no subject)").strip()
+    msg["X-Backout-Original-Date"] = str(date_str)
+
+    body_text = body or ""
+    if not body_text.endswith("\n"):
+        body_text += "\n"
+    msg.set_content(body_text)
+
+    with open(filepath, "wb") as f:
+        f.write(msg.as_bytes(policy=policy.SMTP))
+
+
 def save_email(date_str, sender, subject, body, con=None):
     close_after = con is None
     if con is None:
@@ -117,8 +161,9 @@ def save_email(date_str, sender, subject, body, con=None):
 
     date_key = date_str if isinstance(date_str, str) else date_str.strftime("%Y-%m-%d %H:%M")
     hash_val = email_hash(date_key, sender, subject)
+    existing_filepath = get_backup_filepath(con, hash_val)
 
-    if is_backed_up(con, hash_val):
+    if existing_filepath and existing_filepath.lower().endswith(EXPORT_EXTENSION) and os.path.exists(existing_filepath):
         if close_after:
             con.close()
         return False  # already exists, skipped
@@ -127,11 +172,15 @@ def save_email(date_str, sender, subject, body, con=None):
     folder = os.path.join(BASE_DIR, dt.strftime("%Y"), dt.strftime("%m"))
     os.makedirs(folder, exist_ok=True)
 
-    base = f"{dt.strftime('%Y-%m-%d_%H%M')}_{safe_filename(subject)}"
-    filepath = os.path.join(folder, f"{base}.txt")
+    safe_subject = safe_filename(subject or "(no subject)") or "no subject"
+    base = f"{dt.strftime('%Y-%m-%d_%H%M')}_{safe_subject}"
+    if existing_filepath and existing_filepath.lower().endswith(EXPORT_EXTENSION):
+        filepath = existing_filepath
+    else:
+        filepath = os.path.join(folder, f"{base}{EXPORT_EXTENSION}")
 
     # file already on disk but not in DB (e.g. from a pre-DB backup run) — just register it
-    if os.path.exists(filepath):
+    if os.path.exists(filepath) and not existing_filepath:
         record_backup(con, hash_val, dt.strftime("%Y-%m-%d %H:%M"), sender, subject, filepath)
         if close_after:
             con.close()
@@ -139,18 +188,16 @@ def save_email(date_str, sender, subject, body, con=None):
 
     counter = 2
     while os.path.exists(filepath):
-        filepath = os.path.join(folder, f"{base}_{counter}.txt")
+        filepath = os.path.join(folder, f"{base}_{counter}{EXPORT_EXTENSION}")
         counter += 1
 
-    with open(filepath, "w", encoding="utf-8") as f:
-        f.write(f"DATE:    {date_key}\n")
-        f.write(f"FROM:    {sender.strip()}\n")
-        f.write(f"SUBJECT: {subject.strip()}\n")
-        f.write(f"{'─' * 60}\n\n")
-        f.write(body.strip())
-        f.write("\n")
+    os.makedirs(os.path.dirname(filepath), exist_ok=True)
+    write_eml(filepath, date_key, sender, subject, body, dt)
 
-    record_backup(con, hash_val, dt.strftime("%Y-%m-%d %H:%M"), sender, subject, filepath)
+    if existing_filepath:
+        update_backup_filepath(con, hash_val, dt.strftime("%Y-%m-%d %H:%M"), sender, subject, filepath)
+    else:
+        record_backup(con, hash_val, dt.strftime("%Y-%m-%d %H:%M"), sender, subject, filepath)
 
     if close_after:
         con.close()
