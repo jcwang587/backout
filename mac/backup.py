@@ -1,242 +1,265 @@
+"""Archive the mail exposed by a running Outlook without changing its interface.
+
+A successful run archives the accessible local store, not necessarily all cloud
+mail. New Outlook can expose an older store through its scripting interface.
+"""
+import argparse
+from collections import Counter
+from datetime import datetime, timezone
+from email import policy
+from email.parser import BytesParser
+import hashlib
+import json
+from pathlib import Path
 import subprocess
 import sys
-import os
-import time
-from datetime import datetime
+import uuid
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from utils import init_db, save_email, get_stats
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import utils
+
+BRIDGE_PATH = Path(__file__).with_name("outlook_bridge.js")
 
 
-def run(cmd, **kwargs):
+class OutlookError(RuntimeError):
+    """An Outlook failure with a message safe to show in logs."""
+
+
+def bridge(command, *, timeout=60, **arguments):
+    request = json.dumps({"command": command, **arguments}, separators=(",", ":"))
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
+        result = subprocess.run(
+            ["/usr/bin/osascript", "-l", "JavaScript", str(BRIDGE_PATH), request],
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
     except subprocess.TimeoutExpired as exc:
-        return subprocess.CompletedProcess(
-            cmd,
-            124,
-            stdout=exc.stdout or "",
-            stderr=exc.stderr or "Command timed out",
-        )
-
-
-def quit_outlook():
-    run(["osascript", "-e", 'tell application "Microsoft Outlook" to quit'])
-    time.sleep(3)
-
-
-def set_outlook_mode(new_outlook: bool):
-    # EnableNewOutlook is the preference Outlook actually uses to choose the UI.
-    enable_value = "2" if new_outlook else "0"
-    running_value = "true" if new_outlook else "false"
-    commands = [
-        ["defaults", "write", "com.microsoft.Outlook", "EnableNewOutlook", "-int", enable_value],
-        ["defaults", "write", "com.microsoft.Outlook", "IsRunningNewOutlook", "-bool", running_value],
-        ["defaults", "write", "com.microsoft.Outlook", "RunningNewOutlook", "-bool", running_value],
-    ]
-    for cmd in commands:
-        result = run(cmd)
-        if result.returncode != 0:
-            raise RuntimeError(f"Could not switch Outlook mode: {result.stderr.strip()}")
-
-
-def open_outlook():
-    run(["open", "-a", "Microsoft Outlook"])
-
-
-def inbox_snapshot():
-    script = """
-tell application "Microsoft Outlook"
-    set totalCount to 0
-    set inboxCount to 0
-    set currentMonthCount to 0
-    set newestDate to missing value
-    set nowDate to current date
-    set allFolders to every mail folder
-    repeat with f in allFolders
-        if (name of f is "Inbox") then
-            set inboxCount to inboxCount + 1
-            set folderMessages to messages of f
-            set totalCount to totalCount + (count of folderMessages)
-            repeat with m in folderMessages
-                set msgDate to missing value
-                try
-                    set msgDate to time received of m
-                on error
-                    try
-                        set msgDate to time sent of m
-                    end try
-                end try
-                if msgDate is not missing value then
-                    if newestDate is missing value or msgDate > newestDate then
-                        set newestDate to msgDate
-                    end if
-                    if ((year of msgDate) is (year of nowDate)) and ((month of msgDate) is (month of nowDate)) then
-                        set currentMonthCount to currentMonthCount + 1
-                    end if
-                end if
-            end repeat
-        end if
-    end repeat
-    set newestText to "none"
-    if newestDate is not missing value then set newestText to newestDate as string
-    return (totalCount as string) & "|" & (inboxCount as string) & "|" & (currentMonthCount as string) & "|" & newestText
-end tell
-"""
-    result = run(["osascript", "-e", script])
-    if result.returncode != 0:
-        return {"total": 0, "inboxes": 0, "current_month": 0, "newest": "none"}
+        raise OutlookError("Outlook request timed out; rerun to resume safely.") from exc
+    except OSError as exc:
+        raise OutlookError("The macOS Outlook scripting service is unavailable.") from exc
+    if result.returncode:
+        # Apple-event errors can embed message content. Do not log raw stderr.
+        raise OutlookError("Outlook scripting failed. Check macOS Automation access for this terminal.")
     try:
-        total, inboxes, current_month, newest = result.stdout.strip().split("|", 3)
-        return {
-            "total": int(total),
-            "inboxes": int(inboxes),
-            "current_month": int(current_month),
-            "newest": newest,
-        }
-    except ValueError:
-        return {"total": 0, "inboxes": 0, "current_month": 0, "newest": "none"}
+        payload = json.loads(result.stdout)
+    except (ValueError, TypeError) as exc:
+        raise OutlookError("Outlook returned an unreadable response.") from exc
+    if not isinstance(payload, dict):
+        raise OutlookError("Outlook returned an invalid response.")
+    if payload.get("error") == "not_running":
+        raise OutlookError("Open Outlook manually, then run the backup again.")
+    if payload.get("error"):
+        raise OutlookError("Outlook could not read the requested local mail data.")
+    return payload
 
 
-def wait_for_outlook_ready(timeout=90):
-    print("Waiting for Outlook to load", end="", flush=True)
-    start = time.time()
-    while time.time() - start < timeout:
-        snapshot = inbox_snapshot()
-        if snapshot["total"] > 0:
-            print(f" ready ({snapshot['total']} emails).")
-            return True
-        print(".", end="", flush=True)
-        time.sleep(5)
-    print(" timed out.")
-    return False
+def batches(items, size):
+    for start in range(0, len(items), size):
+        yield items[start:start + size]
 
 
-def request_outlook_sync():
-    result = run(["osascript", "-e", 'tell application "Microsoft Outlook" to sync'], timeout=30)
-    return result.returncode == 0
+def _attachment_parts(message):
+    return sum(
+        1 for part in message.walk()
+        if part.get_content_disposition() == "attachment" or part.get_filename()
+        or (not part.is_multipart() and bool(part.get("Content-ID")))
+        or (not part.is_multipart() and part.get_content_disposition() == "inline")
+    )
 
 
-def sync_outlook(timeout=120, settle_time=15):
-    print("Syncing emails", end="", flush=True)
-    if not request_outlook_sync():
-        print(" could not request sync; continuing with currently visible emails.")
-        return inbox_snapshot()
+def validate_source(record):
+    """Reject known incomplete mail before marking it successfully saved."""
+    source = record.get("raw")
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError("missing_raw_source")
+    if record.get("partial") is True:
+        raise ValueError("partially_downloaded")
+    if record.get("partial") is not False:
+        raise ValueError("download_status_unavailable")
+    if record.get("rights_protected") is True:
+        raise ValueError("rights_protected")
+    expected = record.get("attachment_count")
+    if not isinstance(expected, int) or isinstance(expected, bool) or expected < 0:
+        raise ValueError("attachment_count_unavailable")
+    # Preserve Outlook's source text, including its mixed CR/LF line endings.
+    raw = source.encode("utf-8")
+    parsed = BytesParser(policy=policy.default).parsebytes(raw)
+    if _attachment_parts(parsed) < expected:
+        raise ValueError("attachment_content_missing")
+    return raw
 
-    start = time.time()
-    last_snapshot = inbox_snapshot()
-    last_change = time.time()
-    while time.time() - start < timeout:
-        print(".", end="", flush=True)
-        time.sleep(5)
-        snapshot = inbox_snapshot()
-        if snapshot != last_snapshot:
-            last_snapshot = snapshot
-            last_change = time.time()
-        elif time.time() - last_change >= settle_time:
-            break
 
-    print(f" done ({last_snapshot['total']} emails).")
-    return last_snapshot
+def _selected(record, folder):
+    if folder is None:
+        return True
+    if folder.lower().startswith("id:"):
+        return str(record.get("folder_id")) == folder[3:]
+    return str(record.get("folder_name", "")).casefold() == folder.casefold()
 
 
-def backup_inbox():
-    script = """
-tell application "Microsoft Outlook"
-    set output to ""
-    set allFolders to every mail folder
-    repeat with f in allFolders
-        if (name of f is "Inbox") and ((count of messages of f) > 0) then
-            set msgs to messages of f
-            repeat with m in msgs
-                set msgDate to (time sent of m) as string
+def _write_manifest(path, manifest):
+    """Replace only this run's checkpoint, never an existing backup."""
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("w", encoding="utf-8") as stream:
+        json.dump(manifest, stream, indent=2)
+        stream.write("\n")
+    temporary.replace(path)
 
-                try
-                    set msgSubject to subject of m
-                on error
-                    set msgSubject to "(no subject)"
-                end try
-                if msgSubject is missing value then set msgSubject to "(no subject)"
 
-                try
-                    set msgBody to plain text content of m
-                on error
-                    set msgBody to ""
-                end try
-                if msgBody is missing value then set msgBody to ""
-
-                set sAddr to ""
-                set sName to "(unknown sender)"
-                try
-                    set msgSender to sender of m
-                    set sAddr to address of msgSender
-                    set sName to sAddr
-                    try
-                        set sName to name of msgSender
-                    end try
-                end try
-
-                set output to output & "%%DATE%%:" & msgDate & "\n"
-                set output to output & "%%FROM%%:" & sName & " <" & sAddr & ">\n"
-                set output to output & "%%SUBJECT%%:" & msgSubject & "\n"
-                set output to output & "%%BODY%%:" & msgBody & "\n"
-                set output to output & "%%END%%\n"
-            end repeat
-        end if
-    end repeat
-    return output
-end tell
-"""
-    result = run(["osascript", "-e", script])
-    if result.returncode != 0:
-        print("Backup error:", result.stderr)
-        return
-
-    con = init_db()
-    saved = skipped = already_exists = 0
-    for block in result.stdout.split("%%END%%\n"):
-        block = block.strip()
-        if not block:
-            continue
+def _coverage(dates, accounts, *, today=None):
+    valid = sorted(date for date in dates if isinstance(date, str) and date)
+    if valid:
+        print(f"Visible mail dates: {valid[0][:10]} through {valid[-1][:10]}.")
+    else:
+        print("No dated messages were exposed by Outlook.")
+    print("Coverage: Outlook's accessible local mail only; cloud-mail completeness is unverified.")
+    if not accounts:
+        print("Warning: Outlook exposes no connected accounts to scripting; its local store may be stale.")
+    current = today or datetime.now(timezone.utc).date()
+    if valid:
         try:
-            date_str = block.split("%%DATE%%:")[1].split("\n%%FROM%%:")[0]
-            sender   = block.split("%%FROM%%:")[1].split("\n%%SUBJECT%%:")[0]
-            subject  = block.split("%%SUBJECT%%:")[1].split("\n%%BODY%%:")[0]
-            body     = block.split("%%BODY%%:")[1]
-            if save_email(date_str, sender, subject, body, con):
-                saved += 1
-            else:
-                already_exists += 1
-        except Exception:
-            skipped += 1
-    con.close()
-
-    print(f"New: {saved}  |  Already backed up: {already_exists}  |  Skipped: {skipped}")
-
-    snapshot = inbox_snapshot()
-    if snapshot["current_month"] == 0:
-        current_month = datetime.now().strftime("%Y-%m")
-        print(
-            f"Warning: Outlook did not expose any {current_month} Inbox messages "
-            f"(newest visible: {snapshot['newest']}). "
-            "If you see recent mail in Outlook, manually refresh/sync Outlook, then run this again."
-        )
+            newest = datetime.fromisoformat(valid[-1].replace("Z", "+00:00")).date()
+        except ValueError:
+            return
+        if (current - newest).days > 7:
+            print(f"Warning: newest visible mail is {(current - newest).days} days old. Recent cloud mail may be missing.")
 
 
-print("=== Outlook Email Backup (Mac) ===")
+def run_backup(args):
+    inventory = bridge("inventory", timeout=args.timeout)
+    ids = list(dict.fromkeys(inventory.get("ids", [])))
+    accounts = inventory.get("accounts", [])
+    profile = inventory.get("profile")
+    if not profile:
+        raise OutlookError("Outlook did not identify its local profile; stopped to avoid mixing message identities.")
+    profile_key = hashlib.sha256(str(profile).encode("utf-8")).hexdigest()[:20]
+    print(f"Outlook exposes {len(ids)} local messages in {inventory.get('folder_count', 0)} folders.")
+    if not args.check and not args.no_sync:
+        if accounts:
+            sync = bridge("sync_inboxes", timeout=args.timeout)
+            print(f"Requested Inbox-only sync for {sync.get('requested', 0)} accounts; completion is not assumed.")
+            if sync.get("failed"):
+                print("Warning: some Inbox sync requests failed; archiving currently accessible mail.")
+            inventory = bridge("inventory", timeout=args.timeout)
+            if inventory.get("profile") != profile:
+                raise OutlookError("Outlook's profile changed during the check; run again.")
+            ids = list(dict.fromkeys(inventory.get("ids", [])))
+            accounts = inventory.get("accounts", [])
+        else:
+            print("Inbox sync unavailable: Outlook exposes no accounts to scripting.")
+    manifest = {
+        "version": 1, "started_at": datetime.now(timezone.utc).isoformat(),
+        "coverage": "accessible_local_store_only", "profile": profile_key,
+        "folder_filter": args.folder, "enumerated": len(ids),
+        "completed": False, "messages": [],
+    }
+    con = None
+    manifest_path = None
+    if not args.check:
+        if args.output:
+            utils.BASE_DIR = str(Path(args.output).expanduser().resolve())
+            utils.DB_PATH = str(Path(utils.BASE_DIR) / "backup.db")
+        con = utils.init_db()
+        runs = Path(utils.BASE_DIR) / "runs"
+        runs.mkdir(parents=True, exist_ok=True)
+        manifest_path = runs / f"outlook-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}.json"
+        _write_manifest(manifest_path, manifest)
+    totals = Counter()
+    dates = []
+    selected_count = 0
+    try:
+        for ids_batch in batches(ids, args.batch_size):
+            try:
+                payload = bridge("inspect" if args.check else "fetch", timeout=args.timeout,
+                                 ids=ids_batch, folder=args.folder)
+                records = payload.get("messages", [])
+                if not isinstance(records, list):
+                    raise OutlookError("Outlook returned an invalid message batch.")
+                by_id = {str(record.get("id")): record for record in records if isinstance(record, dict)}
+            except OutlookError:
+                by_id = {}
+            for message_id in ids_batch:
+                record = by_id.get(str(message_id))
+                if record and record.get("filtered"):
+                    continue
+                if record and not record.get("error") and not _selected(record, args.folder):
+                    continue
+                selected_count += 1
+                checkpoint = {"source_id": str(message_id)}
+                if record and record.get("date"):
+                    dates.append(record["date"])
+                    checkpoint["date"] = record["date"]
+                if not record or record.get("error"):
+                    totals["failed"] += 1
+                    checkpoint.update(status="failed", error="message_unavailable")
+                elif args.check:
+                    totals["visible"] += 1
+                    checkpoint["status"] = "visible"
+                else:
+                    try:
+                        raw = validate_source(record)
+                        namespace = f"outlook:{profile_key}:{record.get('account_id') or 'local'}"
+                        saved = utils.save_mime_email(raw, con, source=namespace,
+                                                     source_id=str(message_id), date_hint=record.get("date"))
+                        totals[saved["status"]] += 1
+                        checkpoint.update(status=saved["status"], path=str(saved["path"]))
+                    except Exception as exc:
+                        # Never echo exceptions which might include private mail text.
+                        totals["failed"] += 1
+                        reason = str(exc) if isinstance(exc, ValueError) and str(exc) in {
+                            "missing_raw_source", "partially_downloaded", "download_status_unavailable",
+                            "rights_protected", "attachment_count_unavailable", "attachment_content_missing",
+                        } else "archive_failed"
+                        checkpoint.update(status="failed", error=reason)
+                manifest["messages"].append(checkpoint)
+            if manifest_path:
+                _write_manifest(manifest_path, manifest)
+        manifest["completed"] = True
+        manifest["finished_at"] = datetime.now(timezone.utc).isoformat()
+        manifest["counts"] = dict(totals)
+        if manifest_path:
+            _write_manifest(manifest_path, manifest)
+    finally:
+        if con is not None:
+            con.close()
+    _coverage(dates, accounts)
+    if args.folder and selected_count == 0:
+        print("No accessible messages matched the requested folder.")
+    summary = ", ".join(f"{key}: {value}" for key, value in sorted(totals.items())) or "0 messages"
+    print(("Check" if args.check else "Archive") + f" results: {summary}.")
+    if manifest_path:
+        print(f"Run record: {manifest_path}")
+    if totals["failed"]:
+        print("Some messages could not be archived or inspected. Rerun safely to retry; existing backups are preserved.")
+        return 1
+    return 0
 
-print("Step 1: Opening New Outlook...")
-quit_outlook()
-set_outlook_mode(new_outlook=True)
-open_outlook()
 
-if not wait_for_outlook_ready():
-    print("Could not connect to Outlook. New Outlook remains selected.")
-    exit(1)
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="inspect coverage without syncing or writing a backup")
+    parser.add_argument("--no-sync", action="store_true", help="read local data without requesting Inbox sync")
+    parser.add_argument("--folder", help="folder name or id:NUMBER; default includes all accessible folders")
+    parser.add_argument("--output", help="archive directory; default: ~/email_backup")
+    parser.add_argument("--batch-size", type=int, default=20, help="messages per request (default: 20)")
+    parser.add_argument("--timeout", type=int, default=60, help="seconds per Outlook request (default: 60)")
+    args = parser.parse_args(argv)
+    if not 1 <= args.batch_size <= 100:
+        parser.error("--batch-size must be between 1 and 100")
+    if args.timeout < 1:
+        parser.error("--timeout must be positive")
+    return args
 
-print("Step 2: Syncing and backing up emails...")
-sync_outlook()
-backup_inbox()
 
-print("Done. New Outlook is now open.")
-get_stats()
+def main(argv=None):
+    try:
+        return run_backup(parse_args(argv))
+    except (OutlookError, OSError) as exc:
+        print(f"Backup stopped: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Backup interrupted. Existing files are preserved; rerun to resume safely.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
