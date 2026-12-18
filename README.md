@@ -58,6 +58,23 @@ For inventory queries, also include `Prefer: IdType="ImmutableId"`. Graph's `/me
 
 The importer checks request identities against the inventory, every individual HTTP status, missing responses, strict MIME decoding, and MIME structure. It handles literal MIME and the encoded MIME strings Graph can return even with `Content-Type: text/plain`. It reports counts and dates without printing subjects or bodies.
 
+### Routine runs
+
+`graph_explorer_run.py` builds that export directory from Graph Explorer's own History exports (`.har`) and finishes the run. In Claude Code, open this repository and run `/backup-emails` ([the skill](.claude/skills/backup-emails/SKILL.md)): you sign in to Graph Explorer and approve the run once, and the agent does the rest. By hand:
+
+```sh
+python3 graph_explorer_run.py status
+python3 graph_explorer_run.py collect inventory   # after exporting today's History
+python3 graph_explorer_run.py plan                # inventory and $batch bodies for unarchived messages
+python3 graph_explorer_run.py show-batch 1        # checksum and body to run in Graph Explorer
+python3 graph_explorer_run.py collect batches     # after the batches and a newest-50 listing
+python3 graph_explorer_run.py extract
+python3 graph_explorer_run.py finish              # validate, snapshot, import, verify, report
+python3 graph_explorer_run.py cleanup
+```
+
+The account and tenant come from the export's `/me` and `/organization` results and must match the archive's earlier Graph imports. Work files stay in a private `~/email_backup/.graph-work` until `cleanup`. Each finished run writes `~/email_backup/runs/verified-*/` with its report, verification, inventories and a pre-run database copy. Like the importer, the script has no network, browser or credential code.
+
 ## Preservation and audit
 
 Validated MIME is saved as `.eml`, retaining its headers, message bodies, and attachments present in the source. Existing backup files are retained. Exact-content hashes prevent duplicate imports of identical MIME; mailbox-specific provider IDs record provenance. Changed content is preserved as another version rather than discarded because its provider ID was seen before.
